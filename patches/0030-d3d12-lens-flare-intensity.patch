@@ -1,0 +1,104 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 8390021f..d720dcc4 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2458,6 +2458,81 @@ static void hlsl_replace_all(char* buf, size_t cap, const char* find, const char
+     }
+ }
+ 
++/* Lens-flare intensity (idea and default from the nynjardin port, its patch #77). MotorStorm Apocalypse's flare
++ * program (fp 0x003FE341 in our captures: out.rgb = tex0^2 * tc1, out.a = its inline constant 0 .x = 1, additive
++ * SRC_ALPHA/ONE into the bloom buffer and onto the screen) is recognised by its generated HLSL when compiled. Its
++ * constant literal is replaced by a read of fp_k[0] in the draw's b1 slot, and at record time that slot gets the
++ * intensity. The flares were far brighter than on the console.
++ *   FLARE_SCALE=<k>       0..8, default 0.2 (1 = as the game draws it, 0 = no flares)
++ *   FLARE_SCALE_FILE=<f>  re-read every 200 ms (tune while playing) */
++static volatile u32 s_flare_fp[16];
++static volatile LONG s_flare_n = 0;
++static void flare_register(u32 fp_addr)
++{
++    for (LONG i = 0; i < s_flare_n; i++) if (s_flare_fp[i] == fp_addr) return;
++    if (s_flare_n < 16) {
++        s_flare_fp[s_flare_n] = fp_addr; MemoryBarrier(); s_flare_n++;
++        fprintf(stderr, "[FLARE] fp=0x%08X: recognised as the lens-flare program%c", fp_addr, 10);
++    }
++}
++static int flare_is(u32 fp_addr)
++{
++    for (LONG i = 0; i < s_flare_n; i++) if (s_flare_fp[i] == fp_addr) return 1;
++    return 0;
++}
++static float flare_scale(void)
++{
++    static float k = 0.2f; static int init = 0; static const char* file = NULL; static ULONGLONG last = 0;
++    if (!init) {
++        init = 1;
++        const char* e = getenv("FLARE_SCALE");
++        if (e && *e) { const double v = atof(e); if (v >= 0.0 && v <= 8.0) k = (float)v; }
++        file = getenv("FLARE_SCALE_FILE");
++        if (file && !*file) file = NULL;
++    }
++    if (file) {
++        const ULONGLONG now = GetTickCount64();
++        if (now - last > 200) {
++            last = now;
++            FILE* f = fopen(file, "r");
++            if (f) { double v; if (fscanf(f, "%lf", &v) == 1 && v >= 0.0 && v <= 8.0) k = (float)v; fclose(f); }
++        }
++    }
++    return k;
++}
++/* The flare program as rsx_fp_decompile prints it (inline constants as literals, one texture array):
++ *   h[0].w   = (float4(1,0,0,0)).xxxx         its only constant
++ *   h[0].xyz = rsx_tex[0].Sample(...)          unit 0 only
++ *   h[0].xyz = ((h[0]).xyzw) * ((h[0]).xyzw)
++ *   h[1].xyz = (input.tc1).xyzw
++ *   h[0].xyz = ((h[0]).xyzw) * ((h[1]).xyzw)
++ * On a match the literal becomes _rsx_flare_k (b1 float4 #5 = fp_k[0], see vp_record_cb) and 1 is returned. */
++static int flare_patch_hlsl(char* hlsl, size_t cap)
++{
++    if (strlen(hlsl) >= 6000 || !strstr(hlsl, "rsx_tex[0].Sample(") || strstr(hlsl, "rsx_tex[1]") ||
++        !strstr(hlsl, "(((h[0]).xyzw) * ((h[0]).xyzw))") || !strstr(hlsl, "((input.tc1).xyzw)") ||
++        !strstr(hlsl, "(((h[0]).xyzw) * ((h[1]).xyzw))"))
++        return 0;
++    char* k = strstr(hlsl, "((float4(");
++    if (!k || strstr(k + 1, "((float4(")) return 0;   /* exactly one constant */
++    char* lit = k + 2;                                /* "float4(...)" */
++    char* close = strchr(lit, ')');
++    if (!close || strncmp(close, ")).xxxx)", 8) != 0) return 0;
++    char* decl = strstr(hlsl, "SamplerState rsx_samp[16]");
++    if (!decl || decl > lit) return 0;
++    static const char repl[] = "_rsx_flare_k";
++    static const char cb[] = "cbuffer RsxFlareDraw : register(b1) { float4 _rsx_flare_pad[5]; float4 _rsx_flare_k; };\n";
++    const size_t litlen = (size_t)(close + 1 - lit), len = strlen(hlsl);
++    if (len + sizeof cb + sizeof repl > cap) return 0;
++    /* literal first (it is after the declarations), then the cbuffer */
++    memmove(lit + sizeof repl - 1, lit + litlen, len + 1 - (size_t)(lit + litlen - hlsl));
++    memcpy(lit, repl, sizeof repl - 1);
++    const size_t len2 = strlen(hlsl);
++    memmove(decl + sizeof cb - 1, decl, len2 + 1 - (size_t)(decl - hlsl));
++    memcpy(decl, cb, sizeof cb - 1);
++    return 1;
++}
++
+ /* 3D textures (TEX3D=0 = old: a volume is sampled as its first 2D slice). A unit bound to a volume records
+  * cube = (depth << 8) | 2; cube == 1 stays a cube map. */
+ static int tex3d_on(void)
+@@ -2693,6 +2768,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     { static int fl = -1; if (fl < 0) fl = getenv("FP_LIST") ? 1 : 0;
+       if (fl) fprintf(stderr, "[FPLIST] fp=0x%08X instrs=%d hlsl=%u bytes%c",
+                       fp_addr, n, (unsigned)strlen(hlsl), 10); }
++    if (flare_patch_hlsl(hlsl, sizeof hlsl)) flare_register(fp_addr);   /* lens flare: alpha from b1 (FLARE_SCALE) */
+     /* FP_DUMP=<n>: the first n compiled programs (1 = the old default of 4). */
+     if (getenv("FP_DUMP")) { static int _d=0, _cap=-1;
+       if (_cap < 0) { _cap = atoi(getenv("FP_DUMP")); if (_cap <= 1) _cap = 4; }
+@@ -3869,7 +3945,8 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
+             u32 foff = cellGcmResolveLocated((dr->fp_addr & 0x3u) == 1,
+                                              dr->fp_addr & ~0x3u);
+             if (vm_base && foff != 0xFFFFFFFFu)
+-                rsx_fp_extract_consts(vm_base + foff, RSX_FP_MAX_UCODE, &ts[20], 64);   /* fp_k[64] */
++            {   rsx_fp_extract_consts(vm_base + foff, RSX_FP_MAX_UCODE, &ts[20], 64);   /* fp_k[64] */
++                if (s_flare_n && flare_is(dr->fp_addr)) ts[20] = flare_scale(); }   /* lens flare: alpha = intensity */
+             /* FPK_DBG=1: the fragment constants as the shader will see them.
+              * A program whose only output is fp_k[0].xxxx renders black if
+              * those constants never arrive, which looks identical from the

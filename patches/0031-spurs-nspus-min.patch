@@ -1,0 +1,20 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 82ea66c6..8e7857bc 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -551,6 +551,15 @@ static s32 spurs_initialize_common(u32 spurs_ea, u32 nspus, const char* prefix)
+     ReleaseSRWLockExclusive(&si->lock);
+     ReleaseSRWLockExclusive(&s_inst_directory_lock);
+     si->nspus = (nspus > 0 && nspus <= CELL_SPURS_MAX_SPU) ? nspus : 1;
++    /* SPURS_NSPUS_MIN=<n> (off by default; 6 is the value to try): an instance the title starts with 2+ SPUs gets at
++     * least n, as if it had asked for them (MotorStorm Apocalypse asks for 5). Idea and numbers from the
++     * millennium-h4x0r port: 54.3 -> 56.4 fps with 6; 7 or 8 hung at boot there (the WWS job manager takes at most 6
++     * and the rest spin). Here n is also capped at the instance's slot count (6). */
++    { const char* e = getenv("SPURS_NSPUS_MIN"); const int mn = e ? atoi(e) : 0;
++      const int cap = (int)(sizeof(si->slots) / sizeof(si->slots[0]));
++      if (mn > 0 && si->nspus >= 2 && si->nspus < (u32)mn && mn <= cap) {
++          fprintf(stderr, "[SPURS] title asked for %u SPUs, using %d (SPURS_NSPUS_MIN)%c", si->nspus, mn, 10);
++          si->nspus = (u32)mn; } }
+     memset(si->prefix, 0, sizeof(si->prefix));
+     if (prefix) memcpy(si->prefix, prefix, 15);
+ 

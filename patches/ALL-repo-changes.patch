@@ -2194,3 +2194,451 @@ index 34bcc418..5201fab0 100644
                  s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
                  if (s_d3d.samp_heap) {
                      D3D12_GPU_DESCRIPTOR_HANDLE sb;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 5201fab0..fce1de20 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2452,6 +2452,26 @@ static void hlsl_replace_all(char* buf, size_t cap, const char* find, const char
+     }
+ }
+ 
++/* 3D textures (TEX3D=0 = old: a volume is sampled as its first 2D slice). A unit bound to a volume records
++ * cube = (depth << 8) | 2; cube == 1 stays a cube map. */
++static int tex3d_on(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("TEX3D"); v = !(e && e[0] == '0'); }
++    return v;
++}
++static int tex_is_volume(int cube) { return (cube & 0xFF) == 2 && (cube >> 8) > 1; }
++/* Units bound to an uncompressed 3D texture (a DXT volume stays its first slice). */
++static u32 dr_vol_mask(const D3D12DrawRecord* dr)
++{
++    u32 m = 0;
++    for (int u = 0; u < VP_TEX_UNITS; u++) {
++        const u32 bf = dr->tex[u].fmt & 0x9Fu;
++        if (dr->tex[u].set && tex_is_volume(dr->tex[u].cube) && !(bf >= 0x86u && bf <= 0x88u)) m |= 1u << u;
++    }
++    return m;
++}
++
+ /* Which of a draw's texture units are cube textures, as a 4-bit mask. */
+ static u32 dr_cube_mask(const D3D12DrawRecord* dr)
+ {
+@@ -2465,7 +2485,7 @@ static u32 dr_cube_mask(const D3D12DrawRecord* dr)
+     if (en < 0) { const char* e = getenv("RSX_CUBE_TEX"); en = e ? atoi(e) : 1; }
+     if (!en) return 0;
+     u32 m = 0;
+-    for (int u = 0; u < VP_TEX_UNITS; u++) if (dr->tex[u].set && dr->tex[u].cube) m |= 1u << u;
++    for (int u = 0; u < VP_TEX_UNITS; u++) if (dr->tex[u].set && dr->tex[u].cube == 1) m |= 1u << u;
+     return m;
+ }
+ 
+@@ -2652,7 +2672,14 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     static int ctrl_auto = -1;
+     if (ctrl_auto < 0) ctrl_auto = getenv("RSX_FP_CTRL_AUTO") ? 1 : 0;
+     u32 fp_ctrl = ctrl_auto ? RSX_FP_CTRL_AUTO : ctrl;
+-    int n = rsx_fp_decompile(vm_base + off, RSX_FP_MAX_UCODE, fp_ctrl, hlsl, sizeof(hlsl));
++    /* cube_mask bits 16+ are the units bound to a 3D texture (dr_vol_mask): those programs declare their
++     * textures per unit (Texture3D for the volumes); every other program keeps the old text. */
++    const u32 vol_mask = cube_mask >> 16;
++    int n = vol_mask ? rsx_fp_decompile_vol_ex(vm_base + off, RSX_FP_MAX_UCODE, fp_ctrl, cube_mask & 0xFFFFu, vol_mask,
++                                               hlsl, sizeof(hlsl))
++                     : rsx_fp_decompile(vm_base + off, RSX_FP_MAX_UCODE, fp_ctrl, hlsl, sizeof(hlsl));
++    if (n > 0 && vol_mask) { static int _n = 0; if (PS3_LOG_FIRST(_n, 8))
++        fprintf(stderr, "[TEX3D] fp=0x%08X compiled with volume units mask 0x%X%c", fp_addr, vol_mask, 10); }
+     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); VP_FP_STORE(NULL); return NULL; }
+     /* FP_LIST=1: every program the title actually compiles, with its size. A
+      * fragment program that hangs the GPU shows up here as an implausible
+@@ -2756,7 +2783,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+      * always emits 2D samplers; a cube is sampled with a 3-component direction
+      * and no texel-scale, and the emitted coordinate always ends in the fixed
+      * tail ".xy * rsx_texscale[N].xy", so both edits are exact replacements. */
+-    if (cube_mask) {
++    if (cube_mask & 0xFFFFu) {
+         for (int _u = 0; _u < VP_TEX_UNITS; _u++) {
+             if (!(cube_mask & (1u << _u))) continue;
+             char f1[64], r1[64], f2[64], r2[64];
+@@ -3259,6 +3286,96 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     u32 pitch = (tl.dst_row_bytes + 255) & ~255u;
+     int fresh = 0;
+ 
++    /* A volume (dr_vol_mask): a Texture3D of depth "cube >> 8", staged in the slot's own upload buffer. The guest
++     * texels are put in linear slices first (swizzled: x, y and z bits interleaved, rsx_swizzle_offset_3d; linear:
++     * consecutive w*h slices), then each slice is decoded as a linear 2D image so the channel order matches the
++     * 2D path. */
++    if (tex_is_volume(cube)) {
++        const u32 d = (u32)cube >> 8, sbpp = tl.bytes_per_texel;
++        if (dxt || !sbpp) return -1;
++        rsx_tex_layout tlin;
++        rsx_texture_layout_pitched(fmt | 0x20u, w, h, w * sbpp, &tlin);
++        const u32 vpitch = (tlin.dst_row_bytes + 255u) & ~255u;
++        const u64 vbytes = (u64)vpitch * h * d;
++        if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube)) {
++            gfx_defer_release(t->res, "texture"); t->res = NULL;
++            gfx_defer_release(t->up, "texture upload"); t->up = NULL;
++        }
++        if (!t->res) {
++            D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++            D3D12_RESOURCE_DESC td = {0};
++            td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
++            td.Width = w; td.Height = h; td.DepthOrArraySize = (UINT16)d; td.MipLevels = 1;
++            td.Format = dxfmt; td.SampleDesc.Count = 1; td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++            if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &td,
++                    D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&t->res)))
++                return -1;
++            /* An upload buffer left from an earlier 2D occupant has the wrong size. */
++            if (t->up) { gfx_defer_release(t->up, "texture upload"); t->up = NULL; }
++            fresh = 1;
++            rdoc_name((ID3D12Object*)t->res, "gtex 0x%08X fmt %02X %ux%ux%u volume", off, fmt, w, h, d);
++            { static int _n = 0; if (PS3_LOG_FIRST(_n, 16))
++                fprintf(stderr, "[TEX3D] volume 0x%08X %ux%ux%u fmt 0x%02X %s%c", off, w, h, d, fmt,
++                        tl.swizzled ? "swizzled" : "linear", 10); }
++        }
++        if (!t->up) {
++            D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
++            D3D12_RESOURCE_DESC bd = {0};
++            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = vbytes; bd.Height = 1;
++            bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++            if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
++                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&t->up)))
++                return -1;
++        }
++        const u64 nsrc = (u64)w * h * d * sbpp;
++        u8* lin = (u8*)malloc((size_t)nsrc);
++        if (!lin) return -1;
++        const u8* src = vm_base + off;
++        if (tl.swizzled) {
++            const u32 lw = rsx_log2_ceil(w), lh = rsx_log2_ceil(h), ld = rsx_log2_ceil(d);
++            for (u32 z = 0; z < d; z++)
++                for (u32 y = 0; y < h; y++)
++                    for (u32 x = 0; x < w; x++)
++                        memcpy(lin + (((u64)z * h + y) * w + x) * sbpp,
++                               src + (u64)rsx_swizzle_offset_3d(x, y, z, lw, lh, ld) * sbpp, sbpp);
++        } else {
++            for (u32 z = 0; z < d; z++)
++                for (u32 y = 0; y < h; y++)
++                    memcpy(lin + ((u64)z * h + y) * w * sbpp, src + ((u64)z * h + y) * w * sbpp, (size_t)w * sbpp);
++        }
++        void* mp = NULL; D3D12_RANGE nr0 = {0, 0};
++        if (FAILED(t->up->lpVtbl->Map(t->up, 0, &nr0, &mp)) || !mp) { free(lin); return -1; }
++        for (u32 z = 0; z < d; z++)
++            rsx_texture_decode((u8*)mp + (u64)z * vpitch * h, vpitch, lin + (u64)z * w * h * sbpp, w, h,
++                               &tlin, rsx_texture_argb_is_rgba());
++        t->up->lpVtbl->Unmap(t->up, 0, NULL);
++        free(lin);
++        D3D12_RESOURCE_BARRIER b = {0};
++        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        b.Transition.pResource = t->res;
++        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        if (!fresh) {
++            b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++            b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
++            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
++        }
++        D3D12_TEXTURE_COPY_LOCATION dl = {0}, sl = {0};
++        dl.pResource = t->res; dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dl.SubresourceIndex = 0;
++        sl.pResource = t->up; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++        sl.PlacedFootprint.Offset = 0;
++        sl.PlacedFootprint.Footprint.Format = dxfmt;
++        sl.PlacedFootprint.Footprint.Width = w; sl.PlacedFootprint.Footprint.Height = h;
++        sl.PlacedFootprint.Footprint.Depth = d; sl.PlacedFootprint.Footprint.RowPitch = vpitch;
++        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dl, 0, 0, 0, &sl, NULL);
++        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
++        t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
++        t->cube = cube; t->used = 1;
++        t->csum = TEX_CSUM(vm_base + off, w * h * bpp);
++        return slot;
++    }
++
+     /* Also recreate when the CUBE-ness changes: a slot holding a 2D texture of
+      * the same dimensions would otherwise be reused with 1 array slice while the
+      * cube path copies 6 subresources and writes a 6x upload buffer -- which
+@@ -4202,7 +4319,12 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
+     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+     sv.Shader4ComponentMapping = mapping;
+     sv.Texture2D.MipLevels = 1;
+-    if (cube) {   /* must match the TextureCube declaration in the HLSL */
++    if (cube == 2) {   /* a volume (dr_vol_mask): must match the Texture3D declaration */
++        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
++        sv.Texture3D.MipLevels = 1;
++        sv.Texture3D.MostDetailedMip = 0;
++        sv.Texture3D.ResourceMinLODClamp = 0.0f;
++    } else if (cube) {   /* must match the TextureCube declaration in the HLSL */
+         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+         sv.TextureCube.MipLevels = 1;
+         sv.TextureCube.MostDetailedMip = 0;
+@@ -5268,7 +5390,8 @@ static void render_frame(void)
+                     (_bf == 0x81 || _bf == 0x85 || _bf == 0x8B ||
+                      (_bf >= 0x86 && _bf <= 0x88))) {
+                     double _tt = perf_on() ? perf_now() : 0.0;
+-                    int _cube = dr->tex[_u].cube && (dr_cube_mask(dr) & (1u << _u));
++                    const int _vol = (int)((dr_vol_mask(dr) >> _u) & 1u);
++                    int _cube = _vol ? dr->tex[_u].cube : (dr->tex[_u].cube == 1 && (dr_cube_mask(dr) & (1u << _u)));
+                     int ts = vp_upload_tex_slot(dr->tex[_u].off, dr->tex[_u].w,
+                                                 dr->tex[_u].h, dr->tex[_u].fmt,
+                                                 _cube, dr->tex[_u].mips);
+@@ -5289,7 +5412,7 @@ static void render_frame(void)
+                         srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
+                                   (_bf == 0x81) ? 0x1000
+                                                 : rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf),
+-                                  _cube);
++                                  _vol ? 2 : _cube);
+                         continue;
+                     }
+                 }
+@@ -5312,7 +5435,7 @@ static void render_frame(void)
+                                        dr_num_rts(dr),
+                                        dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
+                                                   : DXGI_FORMAT_R8G8B8A8_UNORM,
+-                                       dr->fp_ctrl, dr->cmask, dr->cull, dr_cube_mask(dr),
++                                       dr->fp_ctrl, dr->cmask, dr->cull, dr_cube_mask(dr) | (dr_vol_mask(dr) << 16),
+                                        dr->zs_key);
+         if (perf_on()) s_perf_pso += perf_now() - _ps0;
+     }
+@@ -5723,7 +5846,7 @@ static void render_frame(void)
+                                                 dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
+                                                            : DXGI_FORMAT_R8G8B8A8_UNORM,
+                                                 dr->fp_ctrl, dr->cmask, dr->cull,
+-                                                dr_cube_mask(dr), dr->zs_key) : NULL;
++                                                dr_cube_mask(dr) | (dr_vol_mask(dr) << 16), dr->zs_key) : NULL;
+                 s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,
+                                                          dpso ? dpso : vpso);
+                 if ((dr->zs_key >> 50) & 1ull) {   /* depth bounds (rec_dbt) */
+@@ -7987,6 +8110,14 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+         s_d3d.cur_texs[unit].fmt = format;   /* full byte: LN(0x20)/UN(0x40) kept */
+         s_d3d.cur_texs[unit].ctrl1 = tex->control1;
+         s_d3d.cur_texs[unit].cube  = (tex->format & 4) ? 1 : 0;
++        /* 3D textures (TEX3D=0 = old; idea from the nynjardin port, its toolkit patch #67): SET_TEXTURE_FORMAT
++         * bits 4-7 = 3 is a volume, depth in SET_TEXTURE_CONTROL3 bits 20-31. Recorded as cube = (depth << 8) | 2.
++         * MotorStorm Apocalypse's vehicle contact-shadow boxes read a 16x16x16 B8 occlusion volume, white on its
++         * faces; sampled as its first slice in 2D their edges came out dark = black boxes around/under the cars. */
++        if (((tex->format >> 4) & 0xFu) == 3u && !(tex->format & 4) && tex3d_on()) {
++            const u32 dd = (tex->control3 >> 20) & 0xFFFu;
++            if (dd > 1u) s_d3d.cur_texs[unit].cube = (int)((dd << 8) | 2u);
++        }
+         s_d3d.cur_texs[unit].mips  = (tex->format >> 16) & 0xFFFFu;
+         s_d3d.cur_texs[unit].addr   = tex->address;
+         s_d3d.cur_texs[unit].filter = tex->filter;
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 97078b35..193cd3ab 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1426,6 +1426,13 @@ int rsx_fp_decompile_ex(const u8* ucode, u32 max_bytes, u32 ctrl,
+         ucode, max_bytes, ctrl, tex_cube_mask, 0, 0, NULL, NULL, NULL, out, out_size, NULL);
+ }
+ 
++int rsx_fp_decompile_vol_ex(const u8* ucode, u32 max_bytes, u32 ctrl,
++                            u32 tex_cube_mask, u32 tex_vol_mask, char* out, u32 out_size)
++{
++    return rsx_fp_decompile_internal(
++        ucode, max_bytes, ctrl, tex_cube_mask, tex_vol_mask, 0, NULL, NULL, NULL, out, out_size, NULL);
++}
++
+ int rsx_fp_decompile_buffered_ex(
+     const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
+     char* out, u32 out_size, u32* out_constant_count)
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+index e55bcc19..2937ed04 100644
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -122,6 +122,11 @@ float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format);
+  * call-site guidance. */
+ int rsx_fp_decompile_ex(const u8* ucode, u32 max_bytes, u32 ctrl,
+                         u32 tex_cube_mask, char* out, u32 out_size);
++/* As rsx_fp_decompile_ex (inline constants as literals), with tex_vol_mask naming
++ * the units bound to a 3D texture: declared Texture3D and sampled with three
++ * coordinates, like the buffered *_expand_vol_ex entry point. */
++int rsx_fp_decompile_vol_ex(const u8* ucode, u32 max_bytes, u32 ctrl,
++                            u32 tex_cube_mask, u32 tex_vol_mask, char* out, u32 out_size);
+ 
+ /* Buffered-constant variant of rsx_fp_decompile_ex. Inline CONST payloads are
+  * represented as fp_constants[N] in a b1 PSConstants cbuffer rather than
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 7d059c70..d6e8af1a 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -618,6 +618,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+     }
+ 
+     if (method == NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE) { state->dbt_enable = data; return 0; }
++    if (method == 0x1D78) { state->zclip_off = !(data & 1u); return 0; }   /* NV4097_SET_ZMIN_MAX_CONTROL */
+     if (method == NV4097_SET_DEPTH_BOUNDS_MIN) { state->dbt_min = data; return 0; }
+     if (method == NV4097_SET_DEPTH_BOUNDS_MAX) { state->dbt_max = data; return 0; }
+ 
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index cd9e9a34..133e3c69 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -299,6 +299,7 @@ typedef struct rsx_state {
+     u32 back_stencil_func, back_stencil_ref, back_stencil_mask, back_stencil_write_mask;
+     u32 back_stencil_op_fail, back_stencil_op_zfail, back_stencil_op_zpass;
+     u32 dbt_enable, dbt_min, dbt_max;   /* NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE / MIN / MAX (float bits) */
++    u32 zclip_off;   /* NV4097_SET_ZMIN_MAX_CONTROL (0x1D78) bit 0 clear = depth clipping off (reset value: on) */
+ 
+     /* Culling */
+     int cull_face_enable;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index fce1de20..8390021f 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2382,6 +2382,12 @@ static u64 rsx_zs_key(const rsx_state* st)
+         k |= (u64)(st->stencil_mask & 0xFFu) << 32;
+         k |= (u64)(st->stencil_write_mask & 0xFFu) << 40;
+     }
++    /* Depth clip (DEPTH_CLIP=0 = old: never clip). The guest's NV4097_SET_ZMIN_MAX_CONTROL bit 0 (reset 1) enables
++     * near/far clipping; the guest-FP PSOs had DepthClipEnable FALSE, so geometry past the near plane was rasterised
++     * clamped (huge stretched polygons) and anything past the far plane was drawn at depth 1. Bit 51 = clipping OFF
++     * (bit 50 is the depth bounds test, rec_dbt). Idea from the nynjardin port. */
++    { static int dc = -1; if (dc < 0) { const char* e = getenv("DEPTH_CLIP"); dc = !(e && e[0] == '0'); }
++      if (!dc || st->zclip_off) k |= 1ull << 51; }
+     return k;
+ }
+ 
+@@ -2905,6 +2911,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+     pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = 16;
+     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++    pd.RasterizerState.DepthClipEnable = ((zs >> 51) & 1ull) ? FALSE : TRUE;   /* rsx_zs_key bit 51 */
+     /* Guest face culling. CULL_OFF=1 forces double-sided, the old
+      * unconditional behaviour -- geometry that vanishes under culling is a
+      * winding/front-face problem, not a missing draw. */
+diff --git a/libs/video/rsx_vp_decompiler.c b/libs/video/rsx_vp_decompiler.c
+index ba6c18eb..25b3cf93 100644
+--- a/libs/video/rsx_vp_decompiler.c
++++ b/libs/video/rsx_vp_decompiler.c
+@@ -612,7 +612,7 @@ static int rsx_vp_decompile_impl(
+     }
+     emit(&o,
+         "struct VSOutput {\n"
+-        "    float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n"
++        "    precise float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n"
+         "    float4 fog:FOG;\n"
+         "    float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3;\n"
+         "    float4 t4:TEXCOORD4; float4 t5:TEXCOORD5; float4 t6:TEXCOORD6; float4 t7:TEXCOORD7;\n"
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 8390021f..d720dcc4 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2458,6 +2458,81 @@ static void hlsl_replace_all(char* buf, size_t cap, const char* find, const char
+     }
+ }
+ 
++/* Lens-flare intensity (idea and default from the nynjardin port, its patch #77). MotorStorm Apocalypse's flare
++ * program (fp 0x003FE341 in our captures: out.rgb = tex0^2 * tc1, out.a = its inline constant 0 .x = 1, additive
++ * SRC_ALPHA/ONE into the bloom buffer and onto the screen) is recognised by its generated HLSL when compiled. Its
++ * constant literal is replaced by a read of fp_k[0] in the draw's b1 slot, and at record time that slot gets the
++ * intensity. The flares were far brighter than on the console.
++ *   FLARE_SCALE=<k>       0..8, default 0.2 (1 = as the game draws it, 0 = no flares)
++ *   FLARE_SCALE_FILE=<f>  re-read every 200 ms (tune while playing) */
++static volatile u32 s_flare_fp[16];
++static volatile LONG s_flare_n = 0;
++static void flare_register(u32 fp_addr)
++{
++    for (LONG i = 0; i < s_flare_n; i++) if (s_flare_fp[i] == fp_addr) return;
++    if (s_flare_n < 16) {
++        s_flare_fp[s_flare_n] = fp_addr; MemoryBarrier(); s_flare_n++;
++        fprintf(stderr, "[FLARE] fp=0x%08X: recognised as the lens-flare program%c", fp_addr, 10);
++    }
++}
++static int flare_is(u32 fp_addr)
++{
++    for (LONG i = 0; i < s_flare_n; i++) if (s_flare_fp[i] == fp_addr) return 1;
++    return 0;
++}
++static float flare_scale(void)
++{
++    static float k = 0.2f; static int init = 0; static const char* file = NULL; static ULONGLONG last = 0;
++    if (!init) {
++        init = 1;
++        const char* e = getenv("FLARE_SCALE");
++        if (e && *e) { const double v = atof(e); if (v >= 0.0 && v <= 8.0) k = (float)v; }
++        file = getenv("FLARE_SCALE_FILE");
++        if (file && !*file) file = NULL;
++    }
++    if (file) {
++        const ULONGLONG now = GetTickCount64();
++        if (now - last > 200) {
++            last = now;
++            FILE* f = fopen(file, "r");
++            if (f) { double v; if (fscanf(f, "%lf", &v) == 1 && v >= 0.0 && v <= 8.0) k = (float)v; fclose(f); }
++        }
++    }
++    return k;
++}
++/* The flare program as rsx_fp_decompile prints it (inline constants as literals, one texture array):
++ *   h[0].w   = (float4(1,0,0,0)).xxxx         its only constant
++ *   h[0].xyz = rsx_tex[0].Sample(...)          unit 0 only
++ *   h[0].xyz = ((h[0]).xyzw) * ((h[0]).xyzw)
++ *   h[1].xyz = (input.tc1).xyzw
++ *   h[0].xyz = ((h[0]).xyzw) * ((h[1]).xyzw)
++ * On a match the literal becomes _rsx_flare_k (b1 float4 #5 = fp_k[0], see vp_record_cb) and 1 is returned. */
++static int flare_patch_hlsl(char* hlsl, size_t cap)
++{
++    if (strlen(hlsl) >= 6000 || !strstr(hlsl, "rsx_tex[0].Sample(") || strstr(hlsl, "rsx_tex[1]") ||
++        !strstr(hlsl, "(((h[0]).xyzw) * ((h[0]).xyzw))") || !strstr(hlsl, "((input.tc1).xyzw)") ||
++        !strstr(hlsl, "(((h[0]).xyzw) * ((h[1]).xyzw))"))
++        return 0;
++    char* k = strstr(hlsl, "((float4(");
++    if (!k || strstr(k + 1, "((float4(")) return 0;   /* exactly one constant */
++    char* lit = k + 2;                                /* "float4(...)" */
++    char* close = strchr(lit, ')');
++    if (!close || strncmp(close, ")).xxxx)", 8) != 0) return 0;
++    char* decl = strstr(hlsl, "SamplerState rsx_samp[16]");
++    if (!decl || decl > lit) return 0;
++    static const char repl[] = "_rsx_flare_k";
++    static const char cb[] = "cbuffer RsxFlareDraw : register(b1) { float4 _rsx_flare_pad[5]; float4 _rsx_flare_k; };\n";
++    const size_t litlen = (size_t)(close + 1 - lit), len = strlen(hlsl);
++    if (len + sizeof cb + sizeof repl > cap) return 0;
++    /* literal first (it is after the declarations), then the cbuffer */
++    memmove(lit + sizeof repl - 1, lit + litlen, len + 1 - (size_t)(lit + litlen - hlsl));
++    memcpy(lit, repl, sizeof repl - 1);
++    const size_t len2 = strlen(hlsl);
++    memmove(decl + sizeof cb - 1, decl, len2 + 1 - (size_t)(decl - hlsl));
++    memcpy(decl, cb, sizeof cb - 1);
++    return 1;
++}
++
+ /* 3D textures (TEX3D=0 = old: a volume is sampled as its first 2D slice). A unit bound to a volume records
+  * cube = (depth << 8) | 2; cube == 1 stays a cube map. */
+ static int tex3d_on(void)
+@@ -2693,6 +2768,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     { static int fl = -1; if (fl < 0) fl = getenv("FP_LIST") ? 1 : 0;
+       if (fl) fprintf(stderr, "[FPLIST] fp=0x%08X instrs=%d hlsl=%u bytes%c",
+                       fp_addr, n, (unsigned)strlen(hlsl), 10); }
++    if (flare_patch_hlsl(hlsl, sizeof hlsl)) flare_register(fp_addr);   /* lens flare: alpha from b1 (FLARE_SCALE) */
+     /* FP_DUMP=<n>: the first n compiled programs (1 = the old default of 4). */
+     if (getenv("FP_DUMP")) { static int _d=0, _cap=-1;
+       if (_cap < 0) { _cap = atoi(getenv("FP_DUMP")); if (_cap <= 1) _cap = 4; }
+@@ -3869,7 +3945,8 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
+             u32 foff = cellGcmResolveLocated((dr->fp_addr & 0x3u) == 1,
+                                              dr->fp_addr & ~0x3u);
+             if (vm_base && foff != 0xFFFFFFFFu)
+-                rsx_fp_extract_consts(vm_base + foff, RSX_FP_MAX_UCODE, &ts[20], 64);   /* fp_k[64] */
++            {   rsx_fp_extract_consts(vm_base + foff, RSX_FP_MAX_UCODE, &ts[20], 64);   /* fp_k[64] */
++                if (s_flare_n && flare_is(dr->fp_addr)) ts[20] = flare_scale(); }   /* lens flare: alpha = intensity */
+             /* FPK_DBG=1: the fragment constants as the shader will see them.
+              * A program whose only output is fp_k[0].xxxx renders black if
+              * those constants never arrive, which looks identical from the
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 82ea66c6..8e7857bc 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -551,6 +551,15 @@ static s32 spurs_initialize_common(u32 spurs_ea, u32 nspus, const char* prefix)
+     ReleaseSRWLockExclusive(&si->lock);
+     ReleaseSRWLockExclusive(&s_inst_directory_lock);
+     si->nspus = (nspus > 0 && nspus <= CELL_SPURS_MAX_SPU) ? nspus : 1;
++    /* SPURS_NSPUS_MIN=<n> (off by default; 6 is the value to try): an instance the title starts with 2+ SPUs gets at
++     * least n, as if it had asked for them (MotorStorm Apocalypse asks for 5). Idea and numbers from the
++     * millennium-h4x0r port: 54.3 -> 56.4 fps with 6; 7 or 8 hung at boot there (the WWS job manager takes at most 6
++     * and the rest spin). Here n is also capped at the instance's slot count (6). */
++    { const char* e = getenv("SPURS_NSPUS_MIN"); const int mn = e ? atoi(e) : 0;
++      const int cap = (int)(sizeof(si->slots) / sizeof(si->slots[0]));
++      if (mn > 0 && si->nspus >= 2 && si->nspus < (u32)mn && mn <= cap) {
++          fprintf(stderr, "[SPURS] title asked for %u SPUs, using %d (SPURS_NSPUS_MIN)%c", si->nspus, mn, 10);
++          si->nspus = (u32)mn; } }
+     memset(si->prefix, 0, sizeof(si->prefix));
+     if (prefix) memcpy(si->prefix, prefix, 15);
+ 

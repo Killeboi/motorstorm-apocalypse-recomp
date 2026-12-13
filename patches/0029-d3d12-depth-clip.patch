@@ -1,0 +1,62 @@
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 7d059c70..d6e8af1a 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -618,6 +618,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+     }
+ 
+     if (method == NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE) { state->dbt_enable = data; return 0; }
++    if (method == 0x1D78) { state->zclip_off = !(data & 1u); return 0; }   /* NV4097_SET_ZMIN_MAX_CONTROL */
+     if (method == NV4097_SET_DEPTH_BOUNDS_MIN) { state->dbt_min = data; return 0; }
+     if (method == NV4097_SET_DEPTH_BOUNDS_MAX) { state->dbt_max = data; return 0; }
+ 
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index cd9e9a34..133e3c69 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -299,6 +299,7 @@ typedef struct rsx_state {
+     u32 back_stencil_func, back_stencil_ref, back_stencil_mask, back_stencil_write_mask;
+     u32 back_stencil_op_fail, back_stencil_op_zfail, back_stencil_op_zpass;
+     u32 dbt_enable, dbt_min, dbt_max;   /* NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE / MIN / MAX (float bits) */
++    u32 zclip_off;   /* NV4097_SET_ZMIN_MAX_CONTROL (0x1D78) bit 0 clear = depth clipping off (reset value: on) */
+ 
+     /* Culling */
+     int cull_face_enable;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index fce1de20..8390021f 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2382,6 +2382,12 @@ static u64 rsx_zs_key(const rsx_state* st)
+         k |= (u64)(st->stencil_mask & 0xFFu) << 32;
+         k |= (u64)(st->stencil_write_mask & 0xFFu) << 40;
+     }
++    /* Depth clip (DEPTH_CLIP=0 = old: never clip). The guest's NV4097_SET_ZMIN_MAX_CONTROL bit 0 (reset 1) enables
++     * near/far clipping; the guest-FP PSOs had DepthClipEnable FALSE, so geometry past the near plane was rasterised
++     * clamped (huge stretched polygons) and anything past the far plane was drawn at depth 1. Bit 51 = clipping OFF
++     * (bit 50 is the depth bounds test, rec_dbt). Idea from the nynjardin port. */
++    { static int dc = -1; if (dc < 0) { const char* e = getenv("DEPTH_CLIP"); dc = !(e && e[0] == '0'); }
++      if (!dc || st->zclip_off) k |= 1ull << 51; }
+     return k;
+ }
+ 
+@@ -2905,6 +2911,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+     pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = 16;
+     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++    pd.RasterizerState.DepthClipEnable = ((zs >> 51) & 1ull) ? FALSE : TRUE;   /* rsx_zs_key bit 51 */
+     /* Guest face culling. CULL_OFF=1 forces double-sided, the old
+      * unconditional behaviour -- geometry that vanishes under culling is a
+      * winding/front-face problem, not a missing draw. */
+diff --git a/libs/video/rsx_vp_decompiler.c b/libs/video/rsx_vp_decompiler.c
+index ba6c18eb..25b3cf93 100644
+--- a/libs/video/rsx_vp_decompiler.c
++++ b/libs/video/rsx_vp_decompiler.c
+@@ -612,7 +612,7 @@ static int rsx_vp_decompile_impl(
+     }
+     emit(&o,
+         "struct VSOutput {\n"
+-        "    float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n"
++        "    precise float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n"
+         "    float4 fog:FOG;\n"
+         "    float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3;\n"
+         "    float4 t4:TEXCOORD4; float4 t5:TEXCOORD5; float4 t6:TEXCOORD6; float4 t7:TEXCOORD7;\n"
